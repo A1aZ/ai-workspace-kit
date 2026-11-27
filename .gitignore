@@ -3,6 +3,7 @@ __pycache__/
 *.pyo
 .data/
 .worktrees/
+/panel/gpui/target/
 _sandbox/
 *.egg-info/
 .venv/
