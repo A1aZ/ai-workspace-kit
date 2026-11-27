@@ -1,4 +1,40 @@
-# panel/ · Windows 常驻浮窗（420×700）
+# Cindy Dashboard for Windows
+
+GPUI 版保留置顶、托盘和单实例。可拖窗口边缘调整大小，项目随可用宽度排成一列或两列，正文纵向滚动。窗口记住上次展开的尺寸、位置和置顶设置。点「收起」可只看最近活动的工单，点关闭会收入托盘，从托盘或开始菜单可以唤回。
+
+## 构建
+
+在 Windows x64 的 Visual Studio Developer PowerShell 中运行。需要 Rust stable MSVC、Visual Studio C++ Build Tools、Windows SDK 和 Python 3。建议把 Cargo 产物放到套件目录之外。
+
+```powershell
+$env:CARGO_TARGET_DIR = "$env:LOCALAPPDATA/cindy-dashboard-build"
+cargo test --locked --manifest-path panel/gpui/Cargo.toml
+cargo build --release --locked --manifest-path panel/gpui/Cargo.toml
+```
+
+## 用 Release 二进制切换开始菜单入口
+
+在已有 Cindy Dashboard 安装的机器上运行。默认使用原快捷方式指向的 Python 和本机的 `%LOCALAPPDATA%/CindyDashboard/export-progress.py`。工作进程调用导出器的只读取数函数，每 15 秒刷新 schema 3，并沿用原面板的分组、折叠和五步状态映射。若已有其他进程持续生成 schema 3，可传 `-Export` 指向该 JSON。两种来源都支持手动刷新，读取失败时保留上一份有效数据并显示原因。
+
+先暂存程序并用输出的 EXE 试开一次。可以用 `-Pythonw` 和 `-Producer` 指定不同的本机安装。验收后从旧版托盘点「退出」，再执行带 `-Activate` 的命令。脚本会将旧快捷方式备份在 `%LOCALAPPDATA%/CindyDashboard/gpui/legacy-shortcut.lnk`。
+
+```powershell
+$exe = "$env:CARGO_TARGET_DIR/release/cindy-dashboard.exe"
+.\panel\gpui\install-dashboard.ps1 -Binary $exe
+.\panel\gpui\install-dashboard.ps1 -Binary $exe -Activate
+```
+
+回退时从 GPUI 托盘点「退出」，恢复同名快捷方式，然后从开始菜单重新打开。
+
+```powershell
+.\panel\gpui\install-dashboard.ps1 -Restore
+```
+
+隔离验证可用 `-InstallDir`、`-ShortcutPath` 和 `-Instance`。切换和回退时使用同一个安装目录和快捷方式路径。窗口存档、导出器诊断和交回记录位于安装目录的 `state/`。
+
+「交回」会请求 Cindy 打开现有会话或在导出物指定的项目目录打开新建会话页，同时复制交回文案。用户在 Cindy 内发送。会话已删除时会收起会话箭头，并用项目目录作为交回入口。
+
+## 旧版 Electron 浮窗
 
 一个浮在桌面上的进度小窗：无边框、始终置顶、不进任务栏、可以收成一行。它读的是工作区里那份
 `progress-export.json`，**只读、不发消息、不改工单状态、没有任何写操作**。
@@ -15,7 +51,7 @@
 在本仓库（套件源码树）里直接跑时占位符不会被替换：那时浮窗拿到的默认导出物路径是一段占位符，
 所以要么先装一遍，要么用环境变量把导出物指过去（见下面「路径」）。
 
-## 怎么跑浮窗
+## 怎么跑旧版浮窗
 
 需要 **Node 18+**，并且 `panel/app` 下要先装 Electron（它不在版本库里）：
 

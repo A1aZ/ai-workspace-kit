@@ -26,7 +26,7 @@
   5. <agents-home>/intake/（交接协议，供别的项目的会话读取）
   6. 中心库初始化 + 登记本工作区项目
   7. git 仓库 + 提交闸门（先做首次提交，再启用钩子，避免自己拦自己）
-  8. 浮窗面板 → <工作区>/panel（正文里的占位符换成真实路径；要 Node 18+ 与 npm install electron 才能跑）
+  8. 浮窗面板源码 → <工作区>/panel（Windows 构建及快捷方式说明见 panel/README.md）
 
 第 3–5 步写的是用户级配置，所以它们都受一道检查：agents-home 不是本机真实的
 用户目录时（沙箱 / 临时 / 别人的目录），默认一个字节都不写；agents-home 就是真实
@@ -149,13 +149,13 @@ def template_text(text: str, workspace: str) -> str:
     return text.replace("{{WORKSPACE}}", workspace.replace("\\", "/"))
 
 
-def copy_tree(src: Path, dst: Path, workspace: str, dry: bool) -> int:
+def copy_tree(src: Path, dst: Path, workspace: str, dry: bool, *, exclude: tuple[Path, ...] = ()) -> int:
     count = 0
     for path in sorted(src.rglob("*")):
         if path.is_dir():
             continue
         rel = path.relative_to(src)
-        if "__pycache__" in rel.parts or path.suffix == ".pyc":
+        if "__pycache__" in rel.parts or path.suffix == ".pyc" or any(rel.is_relative_to(item) for item in exclude):
             continue
         target = dst / rel
         count += 1
@@ -311,12 +311,13 @@ def copy_panel(workspace: Path, workspace_str: str, dry: bool) -> int:
     `.mjs` / `.cjs` / `.html` 靠 `TEXT_SUFFIXES` 那三个后缀进这条路径，否则装出来
     的 `main.mjs` 会拿着一串没替换的占位符去读导出物。
 
-    面板不在 `kit/` 里：它是独立的 Electron 子树（`app/` + `tools/` + 样张），装进
-    工作区后仍保持同一层结构，`app/main.mjs` 才能按相对位置找到 `docs/样张/sample.html`。
+    工作区里保留 GPUI 源码、共用取数脚本和旧版浮窗。Cargo 产物与 Electron 的本机依赖
+    用各自的安装入口部署。
     """
     if not PANEL.is_dir():
         return 0
-    return copy_tree(PANEL, workspace / "panel", workspace_str, dry)
+    return copy_tree(PANEL, workspace / "panel", workspace_str, dry,
+                     exclude=(Path("gpui/target"), Path("app/node_modules")))
 
 
 
@@ -572,7 +573,7 @@ def main(argv=None) -> int:
     else:
         panel_files = copy_panel(workspace, workspace_str, dry)
         if panel_files:
-            say(f"   已复制 {panel_files} 个文件：panel/（浮窗要 Node 18+ 与 npm install electron）")
+            say(f"   已复制 {panel_files} 个文件：panel/（Windows 浮窗说明见 panel/README.md）")
             summary.did("浮窗面板")
         else:
             warn("没有找到 panel/；跳过浮窗面板（其余部分照常可用）")
