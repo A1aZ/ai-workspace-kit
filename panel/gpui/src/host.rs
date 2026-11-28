@@ -36,6 +36,14 @@ fn destination<'a>(ticket: &'a Ticket, root: &'a str) -> Result<Destination<'a>>
     anyhow::bail!("没有可用会话，导出物中也没有项目目录")
 }
 
+pub(crate) fn handoff_hint(ticket: &Ticket, root: &str) -> &'static str {
+    match destination(ticket, root) {
+        Ok(Destination::Session(_)) => "打开工单会话并复制交回文案",
+        Ok(Destination::Folder(_)) => "打开项目入口并复制交回文案",
+        Err(_) => "交回工单（没有可用的入口）",
+    }
+}
+
 fn session_link(id: &str) -> String {
     use std::fmt::Write as _;
     let mut link = String::from("cindy://session/");

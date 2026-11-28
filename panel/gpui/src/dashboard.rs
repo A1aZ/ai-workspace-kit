@@ -2,6 +2,7 @@ use crate::{
     config::Config,
     feed::Worker,
     host,
+    icons::Icon,
     layout::Layout,
     model::{Latest, Project, Step, Task, Ticket, Update},
     native::{self, COMPACT, Geometry, PIN},
@@ -9,10 +10,10 @@ use crate::{
 use futures::{FutureExt, StreamExt, select_biased};
 use gpui::{
     AnyView, App, Context, Div, Entity, EventEmitter, FontWeight, Hsla, Image, ScrollHandle,
-    SharedString, Stateful, StyleRefinement, Window, WindowAppearance, WindowControlArea, div, img,
-    prelude::*, px, rgb,
+    SharedString, Stateful, StyleRefinement, Svg, Transformation, Window, WindowAppearance,
+    WindowControlArea, div, img, prelude::*, px, radians, rgb,
 };
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{collections::HashSet, f32::consts::PI, sync::Arc, time::Duration};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -175,14 +176,29 @@ impl Dashboard {
 impl Render for Dashboard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Colors::new(window.appearance());
-        let refresh = self.refreshing.then_some("刷新中").unwrap_or("刷新");
-        let pinned = if self.pinned { "已置顶" } else { "置顶" };
-        let compact = if self.compact { "展开" } else { "收起" };
-        let clock = match (&self.error, self.clock.is_empty()) {
-            (Some(_), true) => "读取失败".to_owned(),
-            (Some(_), false) => format!("上次更新 {}", self.clock),
-            (None, true) => "等待读取".to_owned(),
-            (None, false) => format!("更新于 {}", self.clock),
+        let (refresh_id, refresh) = if self.refreshing {
+            ("refreshing", "刷新中")
+        } else {
+            ("refresh", "刷新工单")
+        };
+        // GPUI keeps an open tooltip with its element ID. Changing the action
+        // also changes the ID so a tooltip for the previous action is dropped.
+        let (pin_id, pinned) = if self.pinned {
+            ("unpin", "取消置顶")
+        } else {
+            ("pin", "置顶窗口")
+        };
+        let (compact_id, compact) = if self.compact {
+            ("expand", "展开窗口")
+        } else {
+            ("compact", "收起窗口")
+        };
+        let clock = match (self.refreshing, &self.error, self.clock.is_empty()) {
+            (true, _, _) => "刷新中…".to_owned(),
+            (false, Some(_), true) => "读取失败".to_owned(),
+            (false, Some(_), false) => format!("上次更新 {}", self.clock),
+            (false, None, true) => "等待读取".to_owned(),
+            (false, None, false) => format!("更新于 {}", self.clock),
         };
         let latest = self
             .latest
@@ -209,6 +225,9 @@ impl Render for Dashboard {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Cindy Dashboard"),
             );
+        let compact_icon = Icon::CHEVRONS_UP
+            .render(16.0, colors.blue)
+            .when(self.compact, flip_arrow);
         let header = div()
             .flex()
             .items_center()
@@ -221,25 +240,36 @@ impl Render for Dashboard {
             .border_color(colors.line)
             .child(title)
             .child(
-                button("refresh", refresh, colors)
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                icon_button(
+                    refresh_id,
+                    Icon::REFRESH.render(16.0, colors.blue),
+                    refresh,
+                    colors,
+                )
+                .when(self.refreshing, |button| button.bg(colors.highlight))
+                .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
             )
             .child(
-                button("pin", pinned, colors).on_click(cx.listener(|this, _, window, cx| {
-                    this.pinned = !this.pinned;
-                    native::post(window, PIN, this.pinned);
-                    cx.notify();
-                })),
+                icon_button(pin_id, Icon::PIN.render(16.0, colors.blue), pinned, colors)
+                    .when(self.pinned, |button| button.bg(colors.highlight))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.pinned = !this.pinned;
+                        native::post(window, PIN, this.pinned);
+                        cx.notify();
+                    })),
             )
-            .child(button("compact", compact, colors).on_click(cx.listener(
-                |this, _, window, cx| {
-                    this.compact = !this.compact;
-                    native::post(window, COMPACT, this.compact);
-                    cx.notify();
-                },
-            )))
             .child(
-                button("close", "×", colors)
+                icon_button(compact_id, compact_icon, compact, colors).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.compact = !this.compact;
+                        native::post(window, COMPACT, this.compact);
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                button("close", colors)
+                    .child("×")
                     .window_control_area(WindowControlArea::Close)
                     .tooltip(tooltip("关窗并收入托盘", colors)),
             );
@@ -527,17 +557,16 @@ impl Board {
                         row.child(self.arrow(&task.key, format!("{key}/arrow"), false, colors, cx))
                     }),
             )
-            .children(
-                task.tickets
-                    .iter()
-                    .filter(|ticket| open || ticket.show)
-                    .map(|ticket| {
-                        self.ticket(ticket, root, layout.inline_ticket, false, colors, cx)
-                    }),
-            )
-            .when(task.tickets.len() > task.shown, |group| {
-                group.child(self.fold(key, "较早工单", task.tickets.len() - task.shown, colors, cx))
-            })
+            .children(task_rows(task, open).map(|row| {
+                match row {
+                    TaskRow::Ticket(ticket) => self
+                        .ticket(ticket, root, layout.inline_ticket, false, colors, cx)
+                        .into_any_element(),
+                    TaskRow::Older(count) => self
+                        .older_fold(key.clone(), count, open, colors, cx)
+                        .into_any_element(),
+                }
+            }))
     }
 
     fn cancelled(&self, colors: Colors, layout: &Layout, cx: &mut Context<Self>) -> Div {
@@ -564,7 +593,30 @@ impl Board {
     ) -> Stateful<Div> {
         let open = self.expanded.contains(&key);
         let label = format!("{}  {caption} · {count}", if open { "▾" } else { "▸" });
-        button(key.clone(), label, colors)
+        self.fold_button(key, colors, cx).child(label)
+    }
+
+    fn older_fold(
+        &self,
+        key: String,
+        count: usize,
+        open: bool,
+        colors: Colors,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let action = if open { "收起" } else { "展开" };
+        self.fold_button(key, colors, cx)
+            .gap_1()
+            .child(
+                Icon::CHEVRON_DOWN
+                    .render(13.0, colors.blue)
+                    .when(open, flip_arrow),
+            )
+            .child(format!("{action}较早工单（{count} 张）"))
+    }
+
+    fn fold_button(&self, key: String, colors: Colors, cx: &mut Context<Self>) -> Stateful<Div> {
+        button(key.clone(), colors)
             .justify_start()
             .w_full()
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -584,9 +636,10 @@ impl Board {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let session = session.to_owned();
-        button(key, if cancelled { "⊘" } else { "↗" }, colors)
-            .w(px(36.0))
+        button(key, colors)
+            .size(px(44.0))
             .text_size(px(16.0))
+            .child(if cancelled { "⊘" } else { "↗" })
             .tooltip(tooltip("在 Cindy 中打开会话", colors))
             .on_click(cx.listener(move |_, _, _, cx| {
                 let detail = match host::open_session(&session) {
@@ -631,27 +684,27 @@ impl Board {
                         .child(ticket.note.clone()),
                 )
             });
-        let mut controls = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_1()
-            .justify_between()
-            .child(track(ticket, colors));
+        let mut actions = div().flex().flex_none().items_center().gap_1();
         if ticket.resolve {
+            let hint = host::handoff_hint(ticket, root);
             let row = ticket.clone();
             let root = root.to_owned();
-            controls = controls.child(
-                button(format!("resolve/{}", ticket.id), "交回", colors)
-                    .tooltip(tooltip("请求打开会话并复制交回文案", colors))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let detail = host::handoff(&row, &root, &this.config, cx);
-                        cx.emit(ActionResult(detail));
-                    })),
+            actions = actions.child(
+                icon_button(
+                    format!("resolve/{}", ticket.id),
+                    Icon::BUG_OFF.render(18.0, colors.blue),
+                    hint,
+                    colors,
+                )
+                .h(px(44.0))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let detail = host::handoff(&row, &root, &this.config, cx);
+                    cx.emit(ActionResult(detail));
+                })),
             );
         }
         if ticket.arrow {
-            controls = controls.child(self.arrow(
+            actions = actions.child(self.arrow(
                 &ticket.session_id,
                 format!("arrow/{}", ticket.id),
                 cancelled,
@@ -659,6 +712,14 @@ impl Board {
                 cx,
             ));
         }
+        let controls = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .justify_between()
+            .child(track(ticket, colors))
+            .when(ticket.resolve || ticket.arrow, |row| row.child(actions));
         div()
             .flex()
             .gap_2()
@@ -672,18 +733,52 @@ impl Board {
     }
 }
 
+enum TaskRow<'a> {
+    Ticket(&'a Ticket),
+    Older(usize),
+}
+
+fn task_rows(task: &Task, open: bool) -> impl Iterator<Item = TaskRow<'_>> {
+    let newer = task.tickets.iter().filter(|ticket| ticket.show);
+    let older = task.tickets.iter().filter(|ticket| !ticket.show);
+    let count = older.clone().count();
+    newer
+        .map(TaskRow::Ticket)
+        .chain((count > 0).then_some(TaskRow::Older(count)))
+        .chain(older.filter(move |_| open).map(TaskRow::Ticket))
+}
+
+const STEPS: [(&str, Icon); 5] = [
+    ("计划", Icon::CHECKLIST),
+    ("派发", Icon::SEND),
+    ("执行", Icon::PLAY),
+    ("验收", Icon::CHECK),
+    ("合并", Icon::MERGE),
+];
+const REVIEW_STEP: usize = 3;
+
+fn step_status(index: usize, step: Step) -> &'static str {
+    match step {
+        Step::Done => "已完成",
+        Step::Current if index == REVIEW_STEP => "待验收",
+        Step::Current => "当前",
+        Step::Next => "下一步",
+        Step::Todo => "未到",
+        Step::Landed => "已经合入，待补记录",
+        Step::Unlanded => "已记录，提交未合入",
+    }
+}
+
 fn track(ticket: &Ticket, colors: Colors) -> Div {
-    const LABELS: [&str; 5] = ["计划", "派发", "执行", "验收", "合并"];
-    const GLYPHS: [&str; 5] = ["计", "派", "执", "验", "合"];
     let mut line = div().flex().items_center().flex_none();
-    for (index, step) in ticket.steps.iter().enumerate() {
-        let (fill, ink, status) = match step {
-            Step::Done => (colors.green_soft, colors.green, "已完成"),
-            Step::Current => (colors.orange, colors.on_orange, "当前"),
-            Step::Next => (colors.highlight, colors.blue, "下一步"),
-            Step::Todo => (colors.inactive, colors.muted, "未到"),
-            Step::Landed => (colors.highlight, colors.blue, "已经合入，待补记录"),
-            Step::Unlanded => (colors.warning_soft, colors.orange, "已记录，提交未合入"),
+    for (index, ((label, icon), step)) in STEPS.into_iter().zip(ticket.steps).enumerate() {
+        let status = step_status(index, step);
+        let (fill, ink) = match step {
+            Step::Done => (colors.green_soft, colors.green),
+            Step::Current => (colors.orange, colors.on_orange),
+            Step::Next | Step::Landed => (colors.highlight, colors.blue),
+            Step::Todo => (colors.inactive, colors.muted),
+            Step::Unlanded => (colors.warning_soft, colors.warning_text),
         };
         if index > 0 {
             line = line.child(div().w(px(6.0)).h(px(1.0)).bg(colors.line));
@@ -697,12 +792,9 @@ fn track(ticket: &Ticket, colors: Colors) -> Div {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(10.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(ink)
                 .bg(fill)
-                .child(GLYPHS[index])
-                .tooltip(tooltip(format!("{} · {status}", LABELS[index]), colors)),
+                .child(icon.render(13.0, ink))
+                .tooltip(tooltip(format!("{label} · {status}"), colors)),
         );
     }
     line
@@ -741,11 +833,7 @@ fn colored_count(name: &str, count: usize, colors: Colors) -> Div {
         .child(format!("{name} {count}"))
 }
 
-fn button(
-    id: impl Into<SharedString>,
-    label: impl Into<SharedString>,
-    colors: Colors,
-) -> Stateful<Div> {
+fn button(id: impl Into<SharedString>, colors: Colors) -> Stateful<Div> {
     div()
         .id(id.into())
         .flex()
@@ -760,7 +848,22 @@ fn button(
         .text_color(colors.blue)
         .cursor_pointer()
         .hover(move |button| button.bg(colors.highlight))
-        .child(label.into())
+}
+
+fn icon_button(
+    id: impl Into<SharedString>,
+    icon: Svg,
+    hint: &'static str,
+    colors: Colors,
+) -> Stateful<Div> {
+    button(id, colors)
+        .w(px(44.0))
+        .child(icon)
+        .tooltip(tooltip(hint, colors))
+}
+
+fn flip_arrow(icon: Svg) -> Svg {
+    icon.with_transformation(Transformation::rotate(radians(PI)))
 }
 
 fn tooltip(
@@ -830,5 +933,78 @@ impl Colors {
             warning_soft: color(0xffefdf, 0x4b3528),
             warning_text: color(0x844016, 0xffc295),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task(tickets: &[(&str, bool)], shown: usize) -> Task {
+        let tickets: Vec<_> = tickets
+            .iter()
+            .map(|(id, show)| serde_json::json!({
+                "id": id, "title": "", "steps": ["todo", "todo", "todo", "todo", "todo"], "resolve": false,
+                "arrow": false, "sessionId": "", "note": "", "show": show,
+            }))
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "key": "test-task", "name": "测试主任务", "tickets": tickets, "shown": shown,
+        }))
+        .unwrap()
+    }
+
+    fn rows(task: &Task, open: bool) -> Vec<&str> {
+        task_rows(task, open)
+            .map(|row| match row {
+                TaskRow::Ticket(ticket) => ticket.id.as_str(),
+                TaskRow::Older(count) => {
+                    assert_eq!(count, 2);
+                    "fold"
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn keeps_the_older_ticket_button_between_marked_rows_and_history() {
+        let task = task(
+            &[
+                ("recent", true),
+                ("old-a", false),
+                ("running", true),
+                ("old-b", false),
+            ],
+            2,
+        );
+        assert_eq!(rows(&task, false), ["recent", "running", "fold"]);
+        assert_eq!(
+            rows(&task, true),
+            ["recent", "running", "fold", "old-a", "old-b"]
+        );
+    }
+
+    #[test]
+    fn counts_older_tickets_from_the_marks() {
+        let task = task(&[("old-a", false), ("recent", true), ("old-b", false)], 3);
+        assert_eq!(rows(&task, false), ["recent", "fold"]);
+    }
+
+    #[test]
+    fn has_no_older_ticket_button_without_older_rows() {
+        let all_recent = task(&[("recent", true)], 0);
+        let empty = task(&[], 0);
+        for open in [false, true] {
+            assert_eq!(rows(&all_recent, open), ["recent"]);
+            assert!(rows(&empty, open).is_empty());
+        }
+    }
+
+    #[test]
+    fn review_and_merge_tooltips_describe_feed_states() {
+        assert_eq!(step_status(3, Step::Current), "待验收");
+        assert_eq!(step_status(2, Step::Current), "当前");
+        assert_eq!(step_status(4, Step::Landed), "已经合入，待补记录");
+        assert_eq!(step_status(4, Step::Unlanded), "已记录，提交未合入");
     }
 }
