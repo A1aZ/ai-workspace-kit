@@ -42,7 +42,6 @@ pub(crate) struct Task {
     #[serde(default)]
     pub arrow: bool,
     pub tickets: Vec<Ticket>,
-    pub shown: usize,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
