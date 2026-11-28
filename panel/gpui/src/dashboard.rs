@@ -8,9 +8,9 @@ use crate::{
 };
 use futures::{FutureExt, StreamExt, select_biased};
 use gpui::{
-    AnyView, App, Context, Div, Entity, EventEmitter, FontWeight, Hsla, ScrollHandle, SharedString,
-    Stateful, StyleRefinement, Window, WindowAppearance, WindowControlArea, div, prelude::*, px,
-    rgb,
+    AnyView, App, Context, Div, Entity, EventEmitter, FontWeight, Hsla, Image, ScrollHandle,
+    SharedString, Stateful, StyleRefinement, Window, WindowAppearance, WindowControlArea, div, img,
+    prelude::*, px, rgb,
 };
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
@@ -18,6 +18,7 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 
 pub(crate) struct Dashboard {
     config: Arc<Config>,
+    title_icon: Option<Arc<Image>>,
     body: Entity<Board>,
     worker: Option<Worker>,
     clock: String,
@@ -47,6 +48,7 @@ impl Dashboard {
         .detach();
         let mut this = Self {
             config,
+            title_icon: native::title_icon(),
             body,
             worker: None,
             clock: String::new(),
@@ -198,13 +200,9 @@ impl Render for Dashboard {
             .items_center()
             .gap_2()
             .window_control_area(WindowControlArea::Drag)
-            .child(
-                div()
-                    .size(px(8.0))
-                    .rounded_full()
-                    .flex_none()
-                    .bg(colors.blue),
-            )
+            .when_some(self.title_icon.clone(), |title, icon| {
+                title.child(img(icon).size(px(16.0)).flex_none())
+            })
             .child(
                 div()
                     .text_ellipsis()
