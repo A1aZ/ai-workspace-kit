@@ -1,25 +1,32 @@
 use anyhow::{Context as _, Result, ensure};
-use gpui::Window;
+use gpui::{Image, ImageFormat, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::{Deserialize, Serialize};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     ffi::c_void,
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 use windows::Win32::{
     Foundation::{
-        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT,
-        RECT, WPARAM,
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HMODULE, HWND, LPARAM,
+        LRESULT, POINT, RECT, WPARAM,
     },
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
-    System::Threading::CreateMutexW,
+    System::{
+        LibraryLoader::{
+            FindResourceW, GetModuleHandleW, LoadResource, LockResource, SizeofResource,
+        },
+        Threading::CreateMutexW,
+    },
     UI::{
+        Controls::{LIM_SMALL, LoadIconMetric},
         HiDpi::{
-            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, GetSystemMetricsForDpi,
             SetProcessDpiAwarenessContext,
         },
         Shell::{
@@ -29,7 +36,7 @@ use windows::Win32::{
         WindowsAndMessaging::*,
     },
 };
-use windows::core::{HSTRING, w};
+use windows::core::{HSTRING, PCWSTR, w};
 
 const TRAY: u32 = WM_APP + 190;
 pub(crate) const PIN: u32 = WM_APP + 191;
@@ -37,9 +44,36 @@ pub(crate) const COMPACT: u32 = WM_APP + 192;
 pub(crate) const MIN_WIDTH: f32 = 320.0;
 pub(crate) const MIN_HEIGHT: f32 = 290.0;
 const COMPACT_HEIGHT: f32 = 82.0;
+// Resource group 1 in dashboard.rc is also GPUI's Windows class icon.
+const DASHBOARD_ICON: PCWSTR = PCWSTR(1 as *const u16);
 
 pub(crate) fn setup_dpi() {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
+
+pub(crate) fn title_icon() -> Option<Arc<Image>> {
+    let module = unsafe { GetModuleHandleW(None) }.ok()?;
+    let group = icon_resource(module, DASHBOARD_ICON, RT_GROUP_ICON)?;
+    let frame =
+        unsafe { LookupIconIdFromDirectoryEx(group.as_ptr(), true, 32, 32, LR_DEFAULTCOLOR) };
+    let png = icon_resource(module, PCWSTR(frame as *const u16), RT_ICON)?;
+    Some(Arc::new(Image::from_bytes(ImageFormat::Png, png)))
+}
+
+fn icon_resource(module: HMODULE, name: PCWSTR, kind: PCWSTR) -> Option<Vec<u8>> {
+    unsafe {
+        let resource = FindResourceW(Some(module), name, kind);
+        if resource.is_invalid() {
+            return None;
+        }
+        let size = SizeofResource(Some(module), resource) as usize;
+        let data = LockResource(LoadResource(Some(module), resource).ok()?);
+        if data.is_null() || size == 0 {
+            return None;
+        }
+        // The resource stays mapped in the executable while we copy its bytes.
+        Some(std::slice::from_raw_parts(data.cast(), size).to_vec())
+    }
 }
 
 pub(crate) struct Instance {
@@ -152,10 +186,58 @@ struct State {
     file: PathBuf,
     tray: Cell<bool>,
     quitting: Cell<bool>,
+    window_icons: RefCell<WindowIcons>,
+    tray_icon: Icon,
     property: HSTRING,
     activation: u32,
     taskbar_created: u32,
     title: Vec<u16>,
+}
+
+struct Icon(HICON);
+
+impl Drop for Icon {
+    fn drop(&mut self) {
+        let _ = unsafe { DestroyIcon(self.0) };
+    }
+}
+
+struct WindowIcons {
+    small: Icon,
+    large: Icon,
+}
+
+impl WindowIcons {
+    fn load(module: HINSTANCE, dpi: u32) -> Result<Self> {
+        let load = |width, height| unsafe {
+            LoadImageW(
+                Some(module),
+                DASHBOARD_ICON,
+                IMAGE_ICON,
+                GetSystemMetricsForDpi(width, dpi),
+                GetSystemMetricsForDpi(height, dpi),
+                LR_DEFAULTCOLOR,
+            )
+            .map(|handle| Icon(HICON(handle.0)))
+        };
+        Ok(Self {
+            small: load(SM_CXSMICON, SM_CYSMICON).context("无法加载 Dashboard 小窗口图标")?,
+            large: load(SM_CXICON, SM_CYICON).context("无法加载 Dashboard 大窗口图标")?,
+        })
+    }
+
+    fn apply(&self, hwnd: HWND) {
+        for (size, icon) in [(ICON_SMALL, &self.small), (ICON_BIG, &self.large)] {
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(size as usize)),
+                    Some(LPARAM(icon.0.0 as isize)),
+                );
+            }
+        }
+    }
 }
 
 fn dpi(hwnd: HWND) -> f32 {
@@ -245,7 +327,7 @@ impl State {
             uID: 1,
             uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
             uCallbackMessage: TRAY,
-            hIcon: unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default(),
+            hIcon: self.tray_icon.0,
             ..Default::default()
         };
         let len = self.title.len().min(data.szTip.len() - 1);
@@ -356,6 +438,15 @@ unsafe extern "system" fn subclass(
         return LRESULT(0);
     }
     match message {
+        WM_DPICHANGED => {
+            let dpi = u32::from(wparam.0 as u16);
+            if let Ok(module) = unsafe { GetModuleHandleW(None) }
+                && let Ok(icons) = WindowIcons::load(module.into(), dpi)
+            {
+                icons.apply(hwnd);
+                state.window_icons.replace(icons);
+            }
+        }
         WM_NCHITTEST => {
             if let Some(edge) = resize_border(hwnd, lparam, state.geometry.get().compact) {
                 return LRESULT(edge as isize);
@@ -426,7 +517,9 @@ unsafe extern "system" fn subclass(
             let _ = Shell_NotifyIconW(NIM_DELETE, &state.icon(hwnd));
             let _ = RemovePropW(hwnd, &state.property);
             let _ = RemoveWindowSubclass(hwnd, Some(subclass), id);
+            let result = DefSubclassProc(hwnd, message, wparam, lparam);
             drop(Box::from_raw(data as *mut State));
+            return result;
         },
         _ => {}
     }
@@ -441,11 +534,19 @@ pub(crate) fn attach(
     title: &str,
 ) -> Result<()> {
     let hwnd = window_hwnd(window)?;
+    let module = unsafe { GetModuleHandleW(None) }?.into();
+    let window_icons = WindowIcons::load(module, unsafe { GetDpiForWindow(hwnd) }.max(96))?;
+    let tray_icon = Icon(
+        unsafe { LoadIconMetric(Some(module), DASHBOARD_ICON, LIM_SMALL) }
+            .context("无法加载 Dashboard 托盘图标")?,
+    );
     let state = Box::new(State {
         geometry: Cell::new(geometry),
         file,
         tray: Cell::new(false),
         quitting: Cell::new(false),
+        window_icons: RefCell::new(window_icons),
+        tray_icon,
         property: instance.property.clone(),
         activation: instance.activation,
         taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
@@ -463,6 +564,7 @@ pub(crate) fn attach(
             &instance.property,
             Some(HANDLE(1usize as *mut c_void)),
         )?;
+        (&*state).window_icons.borrow().apply(hwnd);
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         let style = (style & !WS_EX_APPWINDOW.0) | WS_EX_TOOLWINDOW.0;
         let _ = ShowWindow(hwnd, SW_HIDE);

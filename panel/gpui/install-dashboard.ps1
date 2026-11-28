@@ -109,6 +109,7 @@ if ($Activate) {
     $next.TargetPath = $app
     $next.WorkingDirectory = $version
     $next.Description = 'Cindy Dashboard'
+    $next.IconLocation = "$app,0"
     $next.Save()
     Copy-Item -LiteralPath $staged -Destination $ShortcutPath -Force
     Write-Output "Updated $ShortcutPath"
