@@ -365,46 +365,47 @@ impl Render for Board {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Colors::new(window.appearance());
         let layout = Layout::for_width(f32::from(window.viewport_size().width));
-        let groups = self.projects.chunks(layout.columns).map(|projects| {
-            let row = div().flex().items_start().w_full().gap_3().children(
-                projects
+        let body = div().flex().flex_col().p_3().pt_1().gap_3().w_full().when(
+            self.projects.is_empty() && self.cancelled.is_empty(),
+            |body| {
+                body.child(
+                    div()
+                        .p_4()
+                        .text_color(colors.muted)
+                        .child(if self.received_feed {
+                            "当前没有工单"
+                        } else {
+                            "等待导出器提供数据"
+                        }),
+                )
+            },
+        );
+        let body = if layout.columns == 1 {
+            body.children(
+                self.projects
                     .iter()
                     .map(|project| self.project(project, &layout, colors, cx)),
-            );
-            row.when(projects.len() < layout.columns, |row| {
-                row.child(div().flex_1().min_w_0())
-            })
-        });
+            )
+        } else {
+            body.children(self.projects.chunks(layout.columns).map(|projects| {
+                let row = div().flex().items_start().w_full().gap_3().children(
+                    projects
+                        .iter()
+                        .map(|project| self.project(project, &layout, colors, cx)),
+                );
+                row.when(projects.len() < layout.columns, |row| {
+                    row.child(div().flex_1().min_w_0())
+                })
+            }))
+        };
         div()
             .id("project-scroll")
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .p_3()
-                    .pt_1()
-                    .gap_3()
-                    .w_full()
-                    .when(
-                        self.projects.is_empty() && self.cancelled.is_empty(),
-                        |body| {
-                            body.child(div().p_4().text_color(colors.muted).child(
-                                if self.received_feed {
-                                    "当前没有工单"
-                                } else {
-                                    "等待导出器提供数据"
-                                },
-                            ))
-                        },
-                    )
-                    .children(groups)
-                    .when(!self.cancelled.is_empty(), |body| {
-                        body.child(self.cancelled(colors, &layout, cx))
-                    }),
-            )
+            .child(body.when(!self.cancelled.is_empty(), |body| {
+                body.child(self.cancelled(colors, &layout, cx))
+            }))
     }
 }
 
@@ -415,7 +416,7 @@ impl Board {
         layout: &Layout,
         colors: Colors,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> impl IntoElement + use<> {
         let key = format!("project/{}", project.name);
         let tasks_key = format!("{key}/tasks");
         let pool_key = format!("{key}/pool");
@@ -479,8 +480,8 @@ impl Board {
             .iter()
             .take(shown_tasks)
             .map(|task| self.task(task, &project.root, &key, layout, colors, cx));
-        card(colors)
-            .flex_1()
+        let card = card(colors)
+            .when(layout.columns > 1, |card| card.flex_1())
             .min_w_0()
             .child(header)
             .children(rows)
@@ -514,7 +515,10 @@ impl Board {
                             cx,
                         ))
                     })
-            })
+            });
+        #[cfg(test)]
+        let card = layout_tests::measure_card(card, &project.name, cx);
+        card
     }
 
     fn task(
@@ -935,6 +939,10 @@ impl Colors {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "dashboard_layout_tests.rs"]
+mod layout_tests;
 
 #[cfg(test)]
 mod tests {
