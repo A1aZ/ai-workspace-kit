@@ -389,6 +389,76 @@ fn check_ticket_dividers(cx: &mut AsyncApp, narrow: BoardWindow) -> Result<()> {
     Ok(())
 }
 
+fn replace_projects(handle: BoardWindow, projects: Vec<Project>, cx: &mut AsyncApp) -> Result<()> {
+    handle.update(cx, |dashboard, _, cx| {
+        dashboard.receive(
+            Ok(Update {
+                feed: Some(Feed {
+                    generated_clock: "12:34:57".into(),
+                    projects,
+                    cancelled: vec![],
+                }),
+                latest: None,
+                error: None,
+            }),
+            cx,
+        );
+    })
+}
+
+fn check_extra_main_tasks(cx: &mut AsyncApp, window: BoardWindow) -> Result<()> {
+    let mut overflow = projects();
+    let first = &mut overflow[0];
+    let extras = ["补充界面测试", "整理归档记录"];
+    for (name, id) in ["核对测试数据", "整理项目工单"]
+        .into_iter()
+        .chain(extras)
+        .zip(["LAYOUT-10", "LAYOUT-11", "LAYOUT-12", "LAYOUT-13"])
+    {
+        first.tasks.push(Task {
+            key: format!("fixture-{id}"),
+            name: name.into(),
+            arrow: false,
+            tickets: vec![ticket(id, name)],
+        });
+    }
+    first.total += 4;
+    first.shown_tasks = 3;
+    replace_projects(window, overflow, cx)?;
+    let closed = capture(window, cx)?;
+    let fold = closed.cards[FIRST_PROJECT].children[4];
+    ensure!(closed.cards["整理项目工单"].outer.bottom() < fold.top());
+    ensure!(extras.iter().all(|name| !closed.cards.contains_key(*name)));
+
+    let open = click(window, fold, cx)?;
+    let open_fold = open.cards[FIRST_PROJECT].children[4];
+    ensure!(
+        open_fold == fold,
+        "main-task fold moved on expansion: closed={fold:?}, open={open_fold:?}"
+    );
+    ensure!(open.cards[extras[0]].outer.top() > fold.bottom());
+    ensure!(open.cards[extras[1]].outer.top() > open.cards[extras[0]].outer.bottom());
+    ensure!(open.cards[FIRST_PROJECT].children[7].top() > open.cards[extras[1]].outer.bottom());
+    ensure!(!open.dividers.contains_key("LAYOUT-05"));
+    ensure!(!open.dividers.contains_key("LAYOUT-07"));
+
+    let older = click(window, open.cards[TASK_NAME].children[3], cx)?;
+    ensure!(older.dividers.contains_key("LAYOUT-05"));
+    let fold_with_older = older.cards[FIRST_PROJECT].children[4];
+    ensure!(older.cards[extras[0]].outer.top() > fold_with_older.bottom());
+    let closed = click(window, fold_with_older, cx)?;
+    ensure!(closed.cards[FIRST_PROJECT].children[4] == fold_with_older);
+    ensure!(extras.iter().all(|name| !closed.cards.contains_key(*name)));
+    ensure!(closed.dividers.contains_key("LAYOUT-05"));
+    let reset = click(window, closed.cards[TASK_NAME].children[3], cx)?;
+    ensure!(reset.cards[FIRST_PROJECT].children[4] == fold);
+    eprintln!(
+        "At {:?} logical width the main-task fold stayed at {fold:?}; two additional tasks appeared below it and the older-ticket fold remained independent",
+        reset.width
+    );
+    replace_projects(window, projects(), cx)
+}
+
 fn check_project_controls(
     cx: &mut AsyncApp,
     narrow: BoardWindow,
@@ -457,22 +527,29 @@ fn check_project_controls(
         "Resized the same board from 320 to 900 and back: two columns then one, card order and collapse preserved"
     );
 
-    narrow.update(cx, |dashboard, _, cx| {
-        let mut refreshed = projects();
-        refreshed.rotate_right(1);
-        dashboard.receive(
-            Ok(Update {
-                feed: Some(Feed {
-                    generated_clock: "12:34:57".into(),
-                    projects: refreshed,
-                    cancelled: vec![],
-                }),
-                latest: None,
-                error: None,
-            }),
-            cx,
-        );
-    })?;
+    let mut refreshed = projects();
+    refreshed.rotate_right(1);
+    replace_projects(
+        narrow,
+        refreshed
+            .into_iter()
+            .filter(|project| project.name != FIRST_PROJECT)
+            .collect(),
+        cx,
+    )?;
+    let missing = capture(narrow, cx)?;
+    ensure!(
+        !missing.cards.contains_key(FIRST_PROJECT),
+        "pin and collapse preferences rendered a project that has no feed rows"
+    );
+    ensure!(
+        missing.cards.contains_key(SECOND_PROJECT) && missing.cards.contains_key(THIRD_PROJECT)
+    );
+    eprintln!("A project removed from the feed disappeared while pinned and collapsed");
+
+    let mut refreshed = projects();
+    refreshed.rotate_right(1);
+    replace_projects(narrow, refreshed, cx)?;
     let refreshed = capture(narrow, cx)?;
     ensure!(project_order(&refreshed) == [FIRST_PROJECT, SECOND_PROJECT, THIRD_PROJECT]);
     ensure!(refreshed.cards[FIRST_PROJECT].children.len() == 1);
@@ -503,12 +580,15 @@ fn check_project_controls(
 
 #[test]
 fn lays_out_project_cards_without_overlap() {
-    let ([narrow, wide], dividers, controls) = with_boards(|cx, [narrow, wide], state_dir| {
-        let initial = [capture(narrow, cx)?, capture(wide, cx)?];
-        let dividers = check_ticket_dividers(cx, narrow);
-        let controls = check_project_controls(cx, narrow, state_dir);
-        Ok((initial, dividers, controls))
-    });
+    let ([narrow, wide], dividers, extra_tasks, controls) =
+        with_boards(|cx, [narrow, wide], state_dir| {
+            let initial = [capture(narrow, cx)?, capture(wide, cx)?];
+            let dividers = check_ticket_dividers(cx, narrow);
+            let extra_tasks =
+                check_extra_main_tasks(cx, wide).and_then(|()| check_extra_main_tasks(cx, narrow));
+            let controls = check_project_controls(cx, narrow, state_dir);
+            Ok((initial, dividers, extra_tasks, controls))
+        });
     // A logical width can round to a fractional pixel at a custom Windows scale.
     for (frame, width) in [(&narrow, 320.0), (&wide, 900.0)] {
         assert!(
@@ -567,7 +647,7 @@ fn lays_out_project_cards_without_overlap() {
         "expected a 12px gap between wide cards, got {gap:?}"
     );
     assert!(
-        dividers.is_ok() && controls.is_ok(),
-        "ticket dividers: {dividers:?}; project controls: {controls:?}"
+        dividers.is_ok() && extra_tasks.is_ok() && controls.is_ok(),
+        "ticket dividers: {dividers:?}; main-task fold: {extra_tasks:?}; project controls: {controls:?}"
     );
 }

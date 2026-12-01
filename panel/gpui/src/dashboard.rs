@@ -566,31 +566,36 @@ impl Board {
     ) -> Div {
         let tasks_key = format!("{key}/tasks");
         let pool_key = format!("{key}/pool");
-        let shown_tasks = if self.expanded.contains(&tasks_key) {
-            project.tasks.len()
-        } else {
-            project.shown_tasks
-        };
+        let (shown_tasks, extra_tasks) = project
+            .tasks
+            .split_at(project.shown_tasks.min(project.tasks.len()));
+        let tasks_open = self.expanded.contains(&tasks_key);
         let shown_pool = if self.expanded.contains(&pool_key) {
             project.pool.len()
         } else {
             project.shown_pool.min(project.pool.len())
         };
         card.children(
-            project
-                .tasks
+            shown_tasks
                 .iter()
-                .take(shown_tasks)
                 .map(|task| self.task(task, &project.root, key, layout, colors, cx)),
         )
-        .when(project.tasks.len() > project.shown_tasks, |card| {
-            card.child(self.fold(
+        .when(!extra_tasks.is_empty(), |card| {
+            card.child(self.chevron_fold(
                 tasks_key,
                 "其余主任务",
-                project.tasks.len() - project.shown_tasks,
+                extra_tasks.len(),
+                "个",
                 colors,
                 cx,
             ))
+            .when(tasks_open, |card| {
+                card.children(
+                    extra_tasks
+                        .iter()
+                        .map(|task| self.task(task, &project.root, key, layout, colors, cx)),
+                )
+            })
         })
         .when(!project.pool.is_empty(), |card| {
             card.child(heading("工单池", colors))
@@ -674,7 +679,7 @@ impl Board {
                         )
                         .into_any_element(),
                     TaskRow::Older(count) => self
-                        .older_fold(key.clone(), count, open, colors, cx)
+                        .chevron_fold(key.clone(), "较早工单", count, "张", colors, cx)
                         .into_any_element(),
                 })
             }));
@@ -708,14 +713,16 @@ impl Board {
         self.fold_button(key, colors, cx).child(label)
     }
 
-    fn older_fold(
+    fn chevron_fold(
         &self,
         key: String,
+        caption: &str,
         count: usize,
-        open: bool,
+        unit: &str,
         colors: Colors,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let open = self.expanded.contains(&key);
         let action = if open { "收起" } else { "展开" };
         self.fold_button(key, colors, cx)
             .gap_1()
@@ -724,7 +731,7 @@ impl Board {
                     .render(13.0, colors.blue)
                     .when(open, flip_arrow),
             )
-            .child(format!("{action}较早工单（{count} 张）"))
+            .child(format!("{action}{caption}（{count} {unit}）"))
     }
 
     fn fold_button(&self, key: String, colors: Colors, cx: &mut Context<Self>) -> Stateful<Div> {
