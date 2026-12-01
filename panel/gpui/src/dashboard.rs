@@ -10,9 +10,9 @@ use crate::{
 };
 use futures::{FutureExt, StreamExt, select_biased};
 use gpui::{
-    AnyView, App, Context, Div, Entity, EventEmitter, FontWeight, Hsla, Image, ScrollHandle,
-    SharedString, Stateful, StyleRefinement, Svg, Transformation, Window, WindowAppearance,
-    WindowControlArea, div, img, prelude::*, px, radians, rgb,
+    AnyView, App, ClickEvent, Context, Div, Entity, EventEmitter, FontWeight, Hsla, Image,
+    MouseDownEvent, ScrollHandle, SharedString, Stateful, StyleRefinement, Svg, Transformation,
+    Window, WindowAppearance, WindowControlArea, div, img, prelude::*, px, radians, rgb,
 };
 use std::{collections::HashSet, f32::consts::PI, sync::Arc, time::Duration};
 
@@ -350,6 +350,7 @@ struct Board {
     cancelled: Vec<Ticket>,
     received_feed: bool,
     card_preferences: CardPreferences,
+    first_header_click: Option<String>,
     expanded: HashSet<String>,
     scroll: ScrollHandle,
 }
@@ -407,6 +408,12 @@ impl Render for Board {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, _| {
+                // GPUI counts clicks across the window. Each new sequence needs its own header.
+                if event.click_count == 1 {
+                    this.first_header_click = None;
+                }
+            }))
             .child(body.when(!self.cancelled.is_empty(), |body| {
                 body.child(self.cancelled(colors, &layout, cx))
             }))
@@ -421,6 +428,7 @@ impl Board {
             projects: Vec::new(),
             cancelled: Vec::new(),
             received_feed: false,
+            first_header_click: None,
             expanded: HashSet::new(),
             scroll: ScrollHandle::new(),
         }
@@ -478,13 +486,28 @@ impl Board {
         let title = layout_tests::measure_card(title, &format!("{name}/title"), cx);
         #[cfg(test)]
         let counts = layout_tests::measure_card(counts, &format!("{name}/counts"), cx);
+        let header_key = key.to_owned();
         let header = div()
+            .id(SharedString::from(format!("project-header/{key}")))
             .flex()
             .flex_col()
             .gap_1()
             .when(!collapsed, |header| header.pb_2())
             .child(title)
-            .child(counts);
+            .child(counts)
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                if !event.standard_click() {
+                    return;
+                }
+                let first = this.first_header_click.take();
+                match event.click_count() {
+                    1 => this.first_header_click = Some(header_key.clone()),
+                    2 if first.as_deref() == Some(header_key.as_str()) => {
+                        this.toggle_project_collapsed(&header_key, cx);
+                    }
+                    _ => {}
+                }
+            }));
         let card = card(colors)
             .when(layout.columns > 1, |card| card.flex_1())
             .min_w_0()
@@ -517,6 +540,7 @@ impl Board {
             .w(px(32.0))
             .when(pinned, |button| button.bg(colors.highlight))
             .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
                 this.card_preferences.toggle_pinned(&key);
                 this.save_card_preferences(cx);
             }))
@@ -543,9 +567,14 @@ impl Board {
         icon_button(id, icon, hint, colors)
             .w(px(32.0))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.card_preferences.toggle_collapsed(&key);
-                this.save_card_preferences(cx);
+                cx.stop_propagation();
+                this.toggle_project_collapsed(&key, cx);
             }))
+    }
+
+    fn toggle_project_collapsed(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.card_preferences.toggle_collapsed(key);
+        self.save_card_preferences(cx);
     }
 
     fn save_card_preferences(&self, cx: &mut Context<Self>) {

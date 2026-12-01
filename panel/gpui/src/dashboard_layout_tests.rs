@@ -3,7 +3,7 @@ use crate::model::Feed;
 use crate::{icons::Icons, native};
 use anyhow::{Context as _, Result, ensure};
 use gpui::{
-    AnyWindowHandle, App, Application, AsyncApp, Bounds, Div, Global, Pixels, ScrollHandle,
+    AnyWindowHandle, App, Application, AsyncApp, Bounds, Div, Global, Pixels, Point, ScrollHandle,
     SharedString, Stateful, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions, point,
     prelude::*, px, size,
 };
@@ -293,15 +293,26 @@ fn native_target(handle: BoardWindow, cx: &mut AsyncApp) -> Result<(HWND, f32)> 
 }
 
 fn click(handle: BoardWindow, bounds: Bounds<Pixels>, cx: &mut AsyncApp) -> Result<Frame> {
+    click_at(handle, bounds.center(), 1, cx)
+}
+
+fn click_at(
+    handle: BoardWindow,
+    point: Point<Pixels>,
+    clicks: usize,
+    cx: &mut AsyncApp,
+) -> Result<Frame> {
     let (hwnd, scale) = native_target(handle, cx)?;
-    let point = bounds.center();
     let x = (f32::from(point.x) * scale).round() as isize;
     let y = (f32::from(point.y) * scale).round() as isize;
     let position = LPARAM(x | (y << 16));
-    // Send to this hidden window directly, outside the GPUI App borrow.
-    unsafe {
-        SendMessageW(hwnd, WM_LBUTTONDOWN, None, Some(position));
-        SendMessageW(hwnd, WM_LBUTTONUP, None, Some(position));
+    // GPUI's Win32 backend counts consecutive button-down messages for client clicks.
+    // Dispatch directly to the hidden HWND outside the GPUI App borrow.
+    for _ in 0..clicks {
+        unsafe {
+            SendMessageW(hwnd, WM_LBUTTONDOWN, None, Some(position));
+            SendMessageW(hwnd, WM_LBUTTONUP, None, Some(position));
+        }
     }
     capture(handle, cx)
 }
@@ -345,6 +356,10 @@ fn project_order(frame: &Frame) -> [&'static str; 3] {
         (bounds.top(), bounds.left())
     });
     names
+}
+
+fn is_collapsed(frame: &Frame, project: &str) -> bool {
+    frame.cards[project].children.len() == 1
 }
 
 fn check_ticket_dividers(cx: &mut AsyncApp, narrow: BoardWindow) -> Result<()> {
@@ -404,6 +419,161 @@ fn replace_projects(handle: BoardWindow, projects: Vec<Project>, cx: &mut AsyncA
             cx,
         );
     })
+}
+
+fn check_header_double_clicks(
+    cx: &mut AsyncApp,
+    window: BoardWindow,
+    project: &str,
+    state_dir: PathBuf,
+) -> Result<()> {
+    let initial = capture(window, cx)?;
+    let width = f32::from(initial.width);
+    let counts_id = format!("{project}/counts");
+    let title = control(&initial, project, 0)?.center();
+    let single_title = click_at(window, title, 1, cx)?;
+    ensure!(
+        !is_collapsed(&single_title, project),
+        "one title click folded {project}"
+    );
+    let count = single_title.cards[&counts_id].children[0].center();
+    let single_count = click_at(window, count, 1, cx)?;
+    ensure!(
+        !is_collapsed(&single_count, project),
+        "one count click folded {project}"
+    );
+
+    let closed = click_at(window, title, 2, cx)?;
+    ensure!(
+        is_collapsed(&closed, project),
+        "two title clicks did not fold {project} at {width}px"
+    );
+    for other in project_order(&closed)
+        .into_iter()
+        .filter(|name| *name != project)
+    {
+        ensure!(
+            !is_collapsed(&closed, other),
+            "folding {project} also folded {other}"
+        );
+    }
+    let count = closed.cards[&counts_id].children[0].center();
+    let open = click_at(window, count, 2, cx)?;
+    ensure!(
+        !is_collapsed(&open, project),
+        "two count clicks did not open {project} at {width}px"
+    );
+
+    let counts = &open.cards[&counts_id];
+    let blank = point(
+        counts.outer.right() - px(4.0),
+        counts.children[0].center().y,
+    );
+    ensure!(counts.children.iter().all(|count| !count.contains(&blank)));
+    let closed = click_at(window, blank, 2, cx)?;
+    ensure!(
+        is_collapsed(&closed, project),
+        "two clicks on blank header space did not fold {project}"
+    );
+
+    let mut refreshed = projects();
+    refreshed.rotate_right(1);
+    replace_projects(window, refreshed, cx)?;
+    let refreshed = capture(window, cx)?;
+    ensure!(
+        is_collapsed(&refreshed, project),
+        "refresh lost the collapsed card"
+    );
+    let reopened = cx.update(|cx| open_board(cx, width, state_dir))??;
+    let reopened = capture(reopened, cx)?;
+    ensure!(
+        is_collapsed(&reopened, project),
+        "reopening lost the collapsed card"
+    );
+
+    let restored = click_at(window, control(&refreshed, project, 0)?.center(), 2, cx)?;
+    ensure!(!is_collapsed(&restored, project));
+    eprintln!(
+        "At {width}px, single clicks kept {project} open, double clicks toggled its header, and refresh and reopen preserved the fold"
+    );
+    Ok(())
+}
+
+#[test]
+fn project_header_double_clicks_toggle_and_persist_each_card() {
+    let (narrow, wide) = with_boards(|cx, [narrow, wide], state_dir| {
+        Ok((
+            check_header_double_clicks(cx, narrow, FIRST_PROJECT, state_dir.clone()),
+            check_header_double_clicks(cx, wide, SECOND_PROJECT, state_dir),
+        ))
+    });
+    assert!(
+        narrow.is_ok() && wide.is_ok(),
+        "narrow: {narrow:?}; wide: {wide:?}"
+    );
+}
+
+#[test]
+fn project_header_buttons_stay_independent_during_rapid_clicks() {
+    with_boards(|cx, windows, _| {
+        for window in windows {
+            let initial = capture(window, cx)?;
+            let arrow = control(&initial, FIRST_PROJECT, 2)?;
+            let closed = click(window, arrow, cx)?;
+            ensure!(
+                is_collapsed(&closed, FIRST_PROJECT),
+                "the arrow did not fold the card"
+            );
+            let open = click(window, arrow, cx)?;
+            ensure!(
+                !is_collapsed(&open, FIRST_PROJECT),
+                "the second arrow click did not reopen the card"
+            );
+            let pin = control(&open, FIRST_PROJECT, 1)?.center();
+            let after_pin = click_at(window, pin, 2, cx)?;
+            ensure!(
+                !is_collapsed(&after_pin, FIRST_PROJECT),
+                "two pin clicks folded the card"
+            );
+        }
+
+        let wide = windows[1];
+        let long_name = FIRST_PROJECT.repeat(3);
+        let mut reordered = projects();
+        reordered[0].name = long_name.clone();
+        reordered.swap(0, 1);
+        replace_projects(wide, reordered, cx)?;
+        let before = capture(wide, cx)?;
+        let pin = control(&before, &long_name, 1)?;
+        let short_pin = control(&before, SECOND_PROJECT, 1)?;
+        let short_header = before.cards[SECOND_PROJECT].children[0];
+        let top = pin.top().max(short_pin.bottom());
+        let bottom = pin.bottom().min(short_header.bottom());
+        ensure!(
+            bottom - top > px(4.0),
+            "fixture needs the long card's pin to overlap the short header vertically"
+        );
+        let position = point(pin.center().x, (top + bottom) / 2.0);
+
+        let moved = click_at(wide, position, 1, cx)?;
+        ensure!(moved.cards[&long_name].outer.left() < moved.cards[SECOND_PROJECT].outer.left());
+        ensure!(moved.cards[SECOND_PROJECT].children[0].contains(&position));
+        ensure!(!control(&moved, SECOND_PROJECT, 1)?.contains(&position));
+        ensure!(!control(&moved, SECOND_PROJECT, 2)?.contains(&position));
+        let after = click_at(wide, position, 1, cx)?;
+        ensure!(
+            !is_collapsed(&after, SECOND_PROJECT),
+            "the second click at the old pin position folded the other card"
+        );
+        ensure!(
+            !is_collapsed(&after, &long_name),
+            "the pin click folded its own card"
+        );
+        eprintln!(
+            "Rapid arrow and pin clicks stayed independent in both widths, including a second click at the pin's old position on another card's header"
+        );
+        Ok(())
+    });
 }
 
 fn check_extra_main_tasks(cx: &mut AsyncApp, window: BoardWindow) -> Result<()> {
