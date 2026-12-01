@@ -84,9 +84,10 @@ with tempfile.TemporaryDirectory() as root:
     active = [
         "main", "still-running", "single-ticket-main", "single-ticket", "mixed-main",
         "review-archive", "review-keep", "empty-main", "needs-archive", "pool-archive", "pool-live",
+        "cancel-archive", "cancel-keep",
     ]
     archive = [("main",), ("single-ticket",), ("review-archive",),
-               ("needs-archive",), ("pool-archive",)]
+               ("needs-archive",), ("pool-archive",), ("cancel-archive",)]
     with closing(sqlite3.connect(db)) as con:
         with con:
             con.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, status TEXT NOT NULL)")
@@ -95,6 +96,13 @@ with tempfile.TemporaryDirectory() as root:
         export.write_text(json.dumps({
             "schemaVersion": 3,
             "source": {"sessionsDb": str(db)},
+            "cancelled": [
+                {"id": "CANCEL-ARCHIVE", "sessionId": "cancel-archive"},
+                {"id": "CANCEL-KEEP", "sessionId": "cancel-keep"},
+                {"id": "CANCEL-MISSING", "sessionId": "missing"},
+                {"id": "CANCEL-DELETED", "sessionId": "deleted"},
+                {"id": "CANCEL-UNASSOCIATED"},
+            ],
             "groups": [
                 {"key": "review", "tasks": [
                     task("main", "Archived main", 20, ticket("MAIN", "Main only", 20, "still-running")),
@@ -124,12 +132,23 @@ with tempfile.TemporaryDirectory() as root:
             before = receive()
             assert list(projects(before)) == ["Main only", "Child only", "Mixed", "Pool only"], before
             assert before["latest"]["id"] == "MAIN"
+            assert ids(before["feed"]["cancelled"]) == [
+                "CANCEL-ARCHIVE", "CANCEL-KEEP", "CANCEL-MISSING", "CANCEL-DELETED", "CANCEL-UNASSOCIATED",
+            ]
             with con:
                 con.executemany("UPDATE sessions SET status = 'archived' WHERE id = ?", archive)
             archived = receive(refresh=True)
             remaining = projects(archived)
             assert list(remaining) == ["Mixed", "Pool only"], f"Projects after archive: {list(remaining)}"
             assert archived["latest"] == {"id": "REVIEW-KEEP", "title": "REVIEW-KEEP"}
+            cancelled = [(row["id"], row["arrow"], row.get("sessionGone", False))
+                         for row in archived["feed"]["cancelled"]]
+            assert cancelled == [
+                ("CANCEL-KEEP", True, False),
+                ("CANCEL-MISSING", False, True),
+                ("CANCEL-DELETED", False, True),
+                ("CANCEL-UNASSOCIATED", False, False),
+            ], f"Cancelled tickets after archive: {cancelled}"
             mixed = remaining["Mixed"]
             assert (mixed["total"], mixed["review"], mixed["needsYou"]) == (7, 2, 2), mixed
             assert [task["name"] for task in mixed["tasks"]] == ["Missing main session", "Current reviews"]
@@ -152,6 +171,7 @@ with tempfile.TemporaryDirectory() as root:
             fallback = receive(refresh=True)
             assert list(projects(fallback)) == list(projects(before)), fallback
             assert fallback["latest"] == before["latest"]
+            assert ids(fallback["feed"]["cancelled"]) == ids(before["feed"]["cancelled"])
             fallback_rows = projects(fallback)["Mixed"]["tasks"][1]["tickets"]
             assert ids(fallback_rows) == ["DELETED", "UNASSOCIATED"]
             assert fallback_rows[0]["arrow"] and not fallback_rows[0].get("sessionGone")

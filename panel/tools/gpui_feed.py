@@ -112,6 +112,10 @@ def model(payload, now, *, cindy_data=None, without_sessions=False):
                 row["arrow"] = False
                 row["sessionGone"] = True
 
+        if archived:
+            feed["cancelled"] = [
+                row for row in feed["cancelled"] if row["sessionId"] not in archived
+            ]
         for row in feed["cancelled"]:
             mark(row)
         for project in feed["projects"]:
