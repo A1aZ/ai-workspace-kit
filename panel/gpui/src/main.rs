@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod card_preferences;
+#[cfg(windows)]
 mod config;
 #[cfg(windows)]
 mod dashboard;

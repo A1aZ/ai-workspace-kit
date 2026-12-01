@@ -1,4 +1,5 @@
 use crate::{
+    card_preferences::{CardPreferences, project_key},
     config::Config,
     feed::Worker,
     host,
@@ -34,14 +35,7 @@ pub(crate) struct Dashboard {
 
 impl Dashboard {
     pub fn new(config: Arc<Config>, geometry: Geometry, cx: &mut Context<Self>) -> Self {
-        let body = cx.new(|_| Board {
-            config: config.clone(),
-            projects: Vec::new(),
-            cancelled: Vec::new(),
-            received_feed: false,
-            expanded: HashSet::new(),
-            scroll: ScrollHandle::new(),
-        });
+        let body = cx.new(|_| Board::new(config.clone()));
         cx.subscribe(&body, |this, _, event: &ActionResult, cx| {
             this.action = Some(event.0.clone());
             cx.notify();
@@ -355,6 +349,7 @@ struct Board {
     projects: Vec<Project>,
     cancelled: Vec<Ticket>,
     received_feed: bool,
+    card_preferences: CardPreferences,
     expanded: HashSet<String>,
     scroll: ScrollHandle,
 }
@@ -380,18 +375,27 @@ impl Render for Board {
                 )
             },
         );
+        let mut projects: Vec<_> = self
+            .projects
+            .iter()
+            .map(|project| (project, project_key(project)))
+            .collect();
+        // The feed stays in activity order. A stable sort keeps that order for unpinned cards.
+        projects.sort_by_cached_key(|(_, key)| {
+            self.card_preferences.pin_rank(key).unwrap_or(usize::MAX)
+        });
         let body = if layout.columns == 1 {
             body.children(
-                self.projects
+                projects
                     .iter()
-                    .map(|project| self.project(project, &layout, colors, cx)),
+                    .map(|(project, key)| self.project(project, key, &layout, colors, cx)),
             )
         } else {
-            body.children(self.projects.chunks(layout.columns).map(|projects| {
+            body.children(projects.chunks(layout.columns).map(|projects| {
                 let row = div().flex().items_start().w_full().gap_3().children(
                     projects
                         .iter()
-                        .map(|project| self.project(project, &layout, colors, cx)),
+                        .map(|(project, key)| self.project(project, key, &layout, colors, cx)),
                 );
                 row.when(projects.len() < layout.columns, |row| {
                     row.child(div().flex_1().min_w_0())
@@ -410,115 +414,209 @@ impl Render for Board {
 }
 
 impl Board {
+    fn new(config: Arc<Config>) -> Self {
+        Self {
+            card_preferences: CardPreferences::load(&config.state_dir),
+            config,
+            projects: Vec::new(),
+            cancelled: Vec::new(),
+            received_feed: false,
+            expanded: HashSet::new(),
+            scroll: ScrollHandle::new(),
+        }
+    }
+
     fn project(
         &self,
         project: &Project,
+        key: &str,
         layout: &Layout,
         colors: Colors,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let key = format!("project/{}", project.name);
-        let tasks_key = format!("{key}/tasks");
-        let pool_key = format!("{key}/pool");
-        let tasks_open = self.expanded.contains(&tasks_key);
-        let pool_open = self.expanded.contains(&pool_key);
+        let collapsed = self.card_preferences.is_collapsed(key);
+        let pinned = self.card_preferences.pin_rank(key).is_some();
         let name = if project.name.is_empty() {
             "未命名项目"
         } else {
             &project.name
         };
+        let title = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(17.0))
+                    .line_height(px(22.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(name.to_owned()),
+            )
+            .child(self.project_pin_button(key, pinned, colors, cx))
+            .child(self.project_fold_button(key, collapsed, colors, cx));
+        let counts = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(colors.muted)
+                    .text_size(px(12.0))
+                    .child(format!("{} 张", project.total)),
+            )
+            .when(project.needs_you > 0, |row| {
+                row.child(colored_count("需要你出手", project.needs_you, colors))
+            })
+            .when(project.review > 0, |row| {
+                row.child(colored_count("待验收", project.review, colors))
+            });
+        #[cfg(test)]
+        let title = layout_tests::measure_card(title, &format!("{name}/title"), cx);
+        #[cfg(test)]
+        let counts = layout_tests::measure_card(counts, &format!("{name}/counts"), cx);
         let header = div()
             .flex()
             .flex_col()
             .gap_1()
-            .pb_2()
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(17.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(name.to_owned()),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(colors.muted)
-                            .text_size(px(12.0))
-                            .child(format!("{} 张", project.total)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .when(project.needs_you > 0, |row| {
-                        row.child(colored_count("需要你出手", project.needs_you, colors))
-                    })
-                    .when(project.review > 0, |row| {
-                        row.child(colored_count("待验收", project.review, colors))
-                    }),
-            );
-        let shown_tasks = if tasks_open {
-            project.tasks.len()
-        } else {
-            project.shown_tasks
-        };
-        let shown_pool = if pool_open {
-            project.pool.len()
-        } else {
-            project.shown_pool
-        };
-        let rows = project
-            .tasks
-            .iter()
-            .take(shown_tasks)
-            .map(|task| self.task(task, &project.root, &key, layout, colors, cx));
+            .when(!collapsed, |header| header.pb_2())
+            .child(title)
+            .child(counts);
         let card = card(colors)
             .when(layout.columns > 1, |card| card.flex_1())
             .min_w_0()
             .child(header)
-            .children(rows)
-            .when(project.tasks.len() > project.shown_tasks, |card| {
-                card.child(self.fold(
-                    tasks_key,
-                    "其余主任务",
-                    project.tasks.len() - project.shown_tasks,
-                    colors,
-                    cx,
-                ))
-            })
-            .when(!project.pool.is_empty(), |card| {
-                card.child(heading("工单池", colors))
-                    .children(project.pool.iter().take(shown_pool).map(|ticket| {
+            .when(!collapsed, |card| {
+                self.project_body(card, project, key, layout, colors, cx)
+            });
+        #[cfg(test)]
+        let card = layout_tests::measure_card(card, &project.name, cx);
+        card
+    }
+
+    fn project_pin_button(
+        &self,
+        key: &str,
+        pinned: bool,
+        colors: Colors,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let hint = if pinned {
+            "取消置顶项目卡"
+        } else {
+            "置顶项目卡"
+        };
+        let icon = Icon::PIN.render(16.0, if pinned { colors.blue } else { colors.muted });
+        let action = if pinned { "unpin" } else { "pin" };
+        let id = format!("project-{action}/{key}");
+        let key = key.to_owned();
+        icon_button(id, icon, hint, colors)
+            .w(px(32.0))
+            .when(pinned, |button| button.bg(colors.highlight))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.card_preferences.toggle_pinned(&key);
+                this.save_card_preferences(cx);
+            }))
+    }
+
+    fn project_fold_button(
+        &self,
+        key: &str,
+        collapsed: bool,
+        colors: Colors,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let hint = if collapsed {
+            "展开项目卡"
+        } else {
+            "收起项目卡"
+        };
+        let icon = Icon::CHEVRON_DOWN
+            .render(16.0, colors.blue)
+            .when(!collapsed, flip_arrow);
+        let action = if collapsed { "expand" } else { "collapse" };
+        let id = format!("project-{action}/{key}");
+        let key = key.to_owned();
+        icon_button(id, icon, hint, colors)
+            .w(px(32.0))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.card_preferences.toggle_collapsed(&key);
+                this.save_card_preferences(cx);
+            }))
+    }
+
+    fn save_card_preferences(&self, cx: &mut Context<Self>) {
+        if let Err(error) = self.card_preferences.save(&self.config.state_dir) {
+            cx.emit(ActionResult(format!("无法保存项目卡偏好：{error:#}")));
+        }
+        cx.notify();
+    }
+
+    fn project_body(
+        &self,
+        card: Div,
+        project: &Project,
+        key: &str,
+        layout: &Layout,
+        colors: Colors,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let tasks_key = format!("{key}/tasks");
+        let pool_key = format!("{key}/pool");
+        let shown_tasks = if self.expanded.contains(&tasks_key) {
+            project.tasks.len()
+        } else {
+            project.shown_tasks
+        };
+        let shown_pool = if self.expanded.contains(&pool_key) {
+            project.pool.len()
+        } else {
+            project.shown_pool.min(project.pool.len())
+        };
+        card.children(
+            project
+                .tasks
+                .iter()
+                .take(shown_tasks)
+                .map(|task| self.task(task, &project.root, key, layout, colors, cx)),
+        )
+        .when(project.tasks.len() > project.shown_tasks, |card| {
+            card.child(self.fold(
+                tasks_key,
+                "其余主任务",
+                project.tasks.len() - project.shown_tasks,
+                colors,
+                cx,
+            ))
+        })
+        .when(!project.pool.is_empty(), |card| {
+            card.child(heading("工单池", colors))
+                .children(project.pool.iter().take(shown_pool).enumerate().map(
+                    |(index, ticket)| {
                         self.ticket(
                             ticket,
                             &project.root,
                             layout.inline_ticket,
                             false,
+                            index + 1 < shown_pool,
                             colors,
                             cx,
                         )
-                    }))
-                    .when(project.pool.len() > project.shown_pool, |card| {
-                        card.child(self.fold(
-                            pool_key,
-                            "其余池中工单",
-                            project.pool.len() - project.shown_pool,
-                            colors,
-                            cx,
-                        ))
-                    })
-            });
-        #[cfg(test)]
-        let card = layout_tests::measure_card(card, &project.name, cx);
-        card
+                    },
+                ))
+                .when(project.pool.len() > project.shown_pool, |card| {
+                    card.child(self.fold(
+                        pool_key,
+                        "其余池中工单",
+                        project.pool.len() - project.shown_pool,
+                        colors,
+                        cx,
+                    ))
+                })
+        })
     }
 
     fn task(
@@ -529,7 +627,7 @@ impl Board {
         layout: &Layout,
         colors: Colors,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> impl IntoElement + use<> {
         let first = task
             .tickets
             .first()
@@ -537,7 +635,8 @@ impl Board {
             .unwrap_or_default();
         let key = format!("{project}/task/{}/{first}", task.key);
         let open = self.expanded.contains(&key);
-        div()
+        let mut rows = task_rows(task, open).peekable();
+        let task_view = div()
             .flex()
             .flex_col()
             .child(
@@ -561,16 +660,27 @@ impl Board {
                         row.child(self.arrow(&task.key, format!("{key}/arrow"), false, colors, cx))
                     }),
             )
-            .children(task_rows(task, open).map(|row| {
-                match row {
+            .children(std::iter::from_fn(|| {
+                Some(match rows.next()? {
                     TaskRow::Ticket(ticket) => self
-                        .ticket(ticket, root, layout.inline_ticket, false, colors, cx)
+                        .ticket(
+                            ticket,
+                            root,
+                            layout.inline_ticket,
+                            false,
+                            matches!(rows.peek(), Some(TaskRow::Ticket(_))),
+                            colors,
+                            cx,
+                        )
                         .into_any_element(),
                     TaskRow::Older(count) => self
                         .older_fold(key.clone(), count, open, colors, cx)
                         .into_any_element(),
-                }
-            }))
+                })
+            }));
+        #[cfg(test)]
+        let task_view = layout_tests::measure_card(task_view, &task.name, cx);
+        task_view
     }
 
     fn cancelled(&self, colors: Colors, layout: &Layout, cx: &mut Context<Self>) -> Div {
@@ -579,11 +689,9 @@ impl Board {
         card(colors)
             .child(self.fold(key, "已取消工单", self.cancelled.len(), colors, cx))
             .when(open, |card| {
-                card.children(
-                    self.cancelled.iter().map(|ticket| {
-                        self.ticket(ticket, "", layout.inline_ticket, true, colors, cx)
-                    }),
-                )
+                card.children(self.cancelled.iter().map(|ticket| {
+                    self.ticket(ticket, "", layout.inline_ticket, true, true, colors, cx)
+                }))
             })
     }
 
@@ -660,6 +768,7 @@ impl Board {
         root: &str,
         inline: bool,
         cancelled: bool,
+        divider: bool,
         colors: Colors,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -724,16 +833,18 @@ impl Board {
             .justify_between()
             .child(track(ticket, colors))
             .when(ticket.resolve || ticket.arrow, |row| row.child(actions));
-        div()
+        let row = div()
             .flex()
             .gap_2()
             .py_2()
-            .border_b_1()
-            .border_color(colors.line)
+            .when(divider, |row| row.border_b_1().border_color(colors.line))
             .when(inline, |row| row.items_center().justify_between())
             .when(!inline, |row| row.flex_col())
             .child(label)
-            .child(controls)
+            .child(controls);
+        #[cfg(test)]
+        let row = layout_tests::record_divider(row, &ticket.id, cx);
+        row
     }
 }
 
@@ -828,6 +939,7 @@ fn heading(text: &'static str, colors: Colors) -> Div {
 
 fn colored_count(name: &str, count: usize, colors: Colors) -> Div {
     div()
+        .flex_none()
         .px_2()
         .py(px(2.0))
         .rounded_md()
