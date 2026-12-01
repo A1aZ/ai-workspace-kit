@@ -39,24 +39,73 @@ def latest_ticket(payload):
 
 
 def session_ids(payload, fallback):
-    source = payload.get("source")
-    declared = source.get("sessionsDb") if isinstance(source, dict) else None
-    path = Path(declared) if isinstance(declared, str) and declared.strip() else None
-    if path is None or not path.is_file():
-        path = datalayer.find_cindy_db(fallback) if fallback else None
-    if not path:
-        return None
+    """Read the openable and archived session IDs from one read-only snapshot."""
     try:
+        source = payload.get("source")
+        declared = source.get("sessionsDb") if isinstance(source, dict) else None
+        path = Path(declared) if isinstance(declared, str) and declared.strip() else None
+        if path is None or not path.is_file():
+            path = datalayer.find_cindy_db(fallback) if fallback else None
+        if path is None:
+            return None, None
+        live, archived = set(), set()
         with closing(datalayer.connect_readonly(path)) as con:
-            return {row[0] for row in con.execute("SELECT id, status FROM sessions")
-                    if row[0] and row[1] != "deleted"}
+            for session_id, status in con.execute("SELECT id, status FROM sessions"):
+                if not session_id or status == "deleted":
+                    continue
+                live.add(session_id)
+                if status == "archived":
+                    archived.add(session_id)
+        return live, archived
     except (OSError, sqlite3.Error):
-        return None
+        return None, None
+
+
+def filter_archived(payload, archived):
+    def split_tickets(entries):
+        visible, hidden = [], []
+        for row in entries or []:
+            if isinstance(row, dict):
+                rows = hidden if str(row.get("ticketSessionId") or "") in archived else visible
+                rows.append(row)
+        return visible, hidden
+
+    groups = []
+    for group in payload.get("groups") or []:
+        if not isinstance(group, dict):
+            continue
+        tasks = []
+        for task in group.get("tasks") or []:
+            if not isinstance(task, dict) or str(task.get("sessionId") or "") in archived:
+                continue
+            visible, hidden = split_tickets(task.get("tickets"))
+            if not visible:
+                continue
+            activity = task.get("lastActivityAt")
+            if hidden:
+                # The exporter folds ticket activity into the task timestamp.
+                # If a hidden row supplied that time, sort by the visible rows.
+                at = exportfeed._activity_ms(activity)
+                if at is not None and any(
+                    exportfeed._activity_ms(row.get("lastActivityAt")) == at for row in hidden
+                ):
+                    activity = max(
+                        (row.get("lastActivityAt") or "" for row in visible),
+                        key=lambda value: exportfeed._activity_ms(value) or 0,
+                    )
+            tasks.append({**task, "tickets": visible, "lastActivityAt": activity})
+        pool, _ = split_tickets(group.get("tickets"))
+        groups.append({**group, "tasks": tasks, "tickets": pool})
+    return {**payload, "groups": groups}
 
 
 def model(payload, now, *, cindy_data=None, without_sessions=False):
+    live, archived = None, None
+    if not without_sessions and isinstance(payload, dict):
+        live, archived = session_ids(payload, cindy_data)
+    if archived:
+        payload = filter_archived(payload, archived)
     feed = exportfeed.normalize(payload, int(now * 1000))
-    live = None if without_sessions else session_ids(payload, cindy_data)
     if live is not None:
         def mark(row):
             if row["sessionId"] and row["sessionId"] not in live:
